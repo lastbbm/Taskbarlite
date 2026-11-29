@@ -1,0 +1,10 @@
+# 构建 / 调试产物
+dist/selftest.txt
+*.bak
+*.pdb
+*.user
+*.suo
+
+# 系统
+Thumbs.db
+desktop.ini
