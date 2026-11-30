@@ -17,9 +17,9 @@ using Microsoft.Win32;
 [assembly: System.Reflection.AssemblyTitle("TaskbarLite")]
 [assembly: System.Reflection.AssemblyProduct("TaskbarLite")]
 [assembly: System.Reflection.AssemblyDescription("Windows 任务栏 CPU/显卡温度与网速监控")]
-[assembly: System.Reflection.AssemblyVersion("1.0.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.0.0.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("1.0.0")]
+[assembly: System.Reflection.AssemblyVersion("1.0.1.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.0.1.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.0.1")]
 [assembly: System.Reflection.AssemblyCopyright("MIT License")]
 
 static class Program
@@ -130,6 +130,7 @@ static class Config
     public static bool ColorTemps = true;
     public static bool RequestAdmin = true;
     public static bool TwoColumn = true;
+    public static bool Reserve = true;      // 在任务栏上给自己占一块位置，程序按钮不会压过来
 
     public static void Load()
     {
@@ -149,6 +150,7 @@ static class Config
                 ColorTemps = Bool(k, "ColorTemps", ColorTemps);
                 RequestAdmin = Bool(k, "RequestAdmin", RequestAdmin);
                 TwoColumn = Bool(k, "TwoColumn", TwoColumn);
+                Reserve = Bool(k, "Reserve", Reserve);
             }
         }
         catch { }
@@ -177,6 +179,7 @@ static class Config
                 k.SetValue("ColorTemps", ColorTemps ? 1 : 0, RegistryValueKind.DWord);
                 k.SetValue("RequestAdmin", RequestAdmin ? 1 : 0, RegistryValueKind.DWord);
                 k.SetValue("TwoColumn", TwoColumn ? 1 : 0, RegistryValueKind.DWord);
+                k.SetValue("Reserve", Reserve ? 1 : 0, RegistryValueKind.DWord);
             }
         }
         catch { }
@@ -218,9 +221,17 @@ static class Native
     public static readonly IntPtr HWND_TOP = IntPtr.Zero;
     public const uint SWP_NOSIZE = 0x0001;
     public const uint SWP_NOMOVE = 0x0002;
+    public const uint SWP_NOZORDER = 0x0004;
     public const uint SWP_NOACTIVATE = 0x0010;
     public const uint SWP_NOOWNERZORDER = 0x0200;
     public const uint GW_HWNDNEXT = 0x0002;
+    public const uint GA_ROOT = 2;
+
+    [DllImport("user32.dll")]
+    public static extern bool IsWindow(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    public static extern IntPtr GetAncestor(IntPtr hWnd, uint flags);
 
     [DllImport("user32.dll")]
     public static extern IntPtr GetTopWindow(IntPtr hWnd);
@@ -759,8 +770,16 @@ class Widget : Form
     NetMeter net;
     System.Windows.Forms.Timer timer;
     System.Windows.Forms.Timer zTimer;
+    System.Windows.Forms.Timer spaceTimer;
     Font font;
     Bitmap scratch;
+
+    // 任务栏"占位"：把任务按钮列表（MSTaskListWClass）的右边界收到读数左边，
+    // 空出来的地方就只属于读数，任务栏占满时程序按钮也不会排过来。
+    IntPtr listHwnd;
+    int savedListW;     // 收窄之前的宽度
+    int spaceW;         // 我们自己设进去的宽度
+    bool spaceSet;      // 现在是不是我们占着位
 
     float textScale = 1f;
     int lastDpi;
@@ -820,6 +839,13 @@ class Widget : Form
         zTimer.Interval = 200;
         zTimer.Tick += delegate { if (!menuOpen) EnsureZOrder(); };
         zTimer.Start();
+
+        // explorer 每次重排任务栏（新开/关闭程序、点任务栏）都会把任务按钮列表的宽度改回去，
+        // 这里轻量核对一次：宽度被改回去了就再收窄。100ms 足够快，肉眼看不到按钮闪进来。
+        spaceTimer = new System.Windows.Forms.Timer();
+        spaceTimer.Interval = 100;
+        spaceTimer.Tick += delegate { if (!menuOpen) KeepSpace(); };
+        spaceTimer.Start();
 
         try { SystemEvents.DisplaySettingsChanged += delegate { firstDraw = true; Relayout(); }; } catch { }
         try { SystemEvents.UserPreferenceChanged += delegate { Theme.Refresh(true); firstDraw = true; }; } catch { }
@@ -1018,7 +1044,118 @@ class Widget : Form
         if (Bounds.X != x || Bounds.Y != y || Width != w || Height != h)
             Bounds = new Rectangle(x, y, w, h);
 
+        // 顺手把任务栏上这块位置占下来（任务栏占满时按钮不要排到读数上）
+        ApplySpace(x, Config.Reserve);
+
         return true;
+    }
+
+    // -------- 任务栏占位 --------
+    // 读数窗口本身是覆盖层，不占任务栏布局：任务栏按钮会一路排到它后面，任务栏占满时
+    // 按钮就压在读数文字上。真正的"占位"只能是让任务栏自己少用一块宽度。
+    // 这里把任务栏内部的"任务按钮列表"（MSTaskListWClass）收窄到读数窗口左边界，
+    // explorer 于是只在这个宽度里排按钮，右边那块就空出来了。
+    // 只对别人的窗口做 SetWindowPos（公开的消息），不去动 rebar band，也不注入 explorer，
+    // 所以不会把 explorer 搞崩。
+    static IntPtr FindChild(IntPtr parent, string cls, int depth)
+    {
+        if (depth < 0 || parent == IntPtr.Zero) return IntPtr.Zero;
+        IntPtr hit = Native.FindWindowEx(parent, IntPtr.Zero, cls, null);
+        if (hit != IntPtr.Zero) return hit;
+        IntPtr child = IntPtr.Zero;
+        int guard = 0;
+        while ((child = Native.FindWindowEx(parent, child, null, null)) != IntPtr.Zero && guard++ < 64)
+        {
+            hit = FindChild(child, cls, depth - 1);
+            if (hit != IntPtr.Zero) return hit;
+        }
+        return IntPtr.Zero;
+    }
+
+    // 任务按钮列表窗口；explorer 重启（句柄失效）后自动重新找
+    IntPtr TaskListWindow()
+    {
+        if (listHwnd != IntPtr.Zero && Native.IsWindow(listHwnd)
+            && Native.GetAncestor(listHwnd, Native.GA_ROOT) == FindTaskbar())
+            return listHwnd;
+
+        listHwnd = IntPtr.Zero;
+        IntPtr tb = FindTaskbar();
+        if (tb != IntPtr.Zero) listHwnd = FindChild(tb, "MSTaskListWClass", 6);
+        return listHwnd;
+    }
+
+    // 只挪任务按钮列表的宽度：不动它的位置 / z 序，也不激活它
+    bool SetListWidth(IntPtr list, int w, int h)
+    {
+        return Native.SetWindowPos(list, IntPtr.Zero, 0, 0, w, h,
+            Native.SWP_NOMOVE | Native.SWP_NOZORDER | Native.SWP_NOACTIVATE);
+    }
+
+    // reserve=true: 把列表右边界收到 widgetLeft（读数窗口左边界）左边，空出读数这块位置。
+    //               只有列表真的伸到读数下面时才动它（Win11 居中任务栏、按钮很少时列表本来就窄，
+    //               这时不动，免得把居中的按钮挤歪）。
+    // reserve=false: 还原成收窄之前的宽度。
+    void ApplySpace(int widgetLeft, bool reserve)
+    {
+        IntPtr list = TaskListWindow();
+        if (list == IntPtr.Zero) return;
+
+        Native.RECT lr;
+        if (!Native.GetWindowRect(list, out lr)) return;
+        int curW = lr.Right - lr.Left, h = lr.Bottom - lr.Top;
+        if (curW <= 0 || h <= 0) return;
+
+        // explorer 又自己排过一次（新开 / 关闭程序后会把宽度改回去）：以它这次给的宽度为准
+        if (spaceSet && curW != spaceW)
+        {
+            savedListW = curW;
+            spaceSet = false;
+        }
+
+        if (!reserve)                                   // 还回去
+        {
+            if (!spaceSet || savedListW <= 0) return;
+            if (SetListWidth(list, savedListW, h))
+            {
+                spaceSet = false;
+                spaceW = 0;
+                savedListW = 0;
+            }
+            return;
+        }
+
+        int want = widgetLeft - S(2) - lr.Left;
+        int fullW;
+        if (spaceSet)
+        {
+            fullW = Math.Max(savedListW, curW);         // 占位时以 explorer 原本给的宽度为上限
+        }
+        else
+        {
+            if (want >= curW) return;                   // 列表本来就没伸过来：不动
+            savedListW = curW;                          // 记下原始宽度
+            fullW = curW;
+        }
+
+        int minW = fullW / 3;                           // 至少给程序按钮留 1/3 宽度
+        if (minW < S(140)) minW = S(140);
+        if (want < minW) want = minW;                   // 读数特别宽时也不把按钮挤没
+        if (want > fullW) want = fullW;                 // 但也不能超过任务栏本来给的宽度
+        if (want == curW) return;
+
+        if (SetListWidth(list, want, h))
+        {
+            spaceSet = true;
+            spaceW = want;
+        }
+    }
+
+    // 定时核对：explorer 重排后把宽度改回去时，再收窄一次
+    void KeepSpace()
+    {
+        if (sensors == null || !Visible) return;
+        ApplySpace(posX, Config.Reserve);
     }
 
     void Relayout()
@@ -1211,6 +1348,7 @@ class Widget : Form
 
             if (!PositionWindow(w, h))
             {
+                ApplySpace(0, false);      // 任务栏不可用（自动隐藏 / 竖排）：把宽度还回去
                 Hide();
                 return;
             }
@@ -1514,7 +1652,7 @@ class Widget : Form
     const int CMD_LEFT = 1200, CMD_RIGHT = 1201, CMD_RESETPOS = 1202;
     const int CMD_RATE = 1300;
     const int CMD_AUTOSTART = 1400, CMD_ELEVATE = 1401, CMD_REDETECT = 1402;
-    const int CMD_DIAG = 1403, CMD_EXIT = 1404, CMD_HELP = 1405;
+    const int CMD_DIAG = 1403, CMD_EXIT = 1404, CMD_HELP = 1405, CMD_RESERVE = 1406;
 
     static readonly int[] FontSizes = { 11, 13, 14, 16, 18, 22 };
     static readonly int[] Rates = { 500, 1000, 2000, 5000 };
@@ -1548,6 +1686,7 @@ class Widget : Form
         AddItem(h, Check(Config.ShowUp, true), CMD_UP, "上传速度");
         AddItem(h, Check(Config.ColorTemps, true), CMD_COLOR, "高温变色 (≥90°C 橙 / ≥98°C 红)");
         AddItem(h, Check(Config.TwoColumn, true), CMD_TWOCOL, "分两列显示 (温度一列 / 网速一列)");
+        AddItem(h, Check(Config.Reserve, true), CMD_RESERVE, "预留任务栏位置 (程序按钮不会压到读数上)");
 
         AddItem(h, Native.MF_SEPARATOR, 0, null);
 
@@ -1605,6 +1744,14 @@ class Widget : Form
         else if (cmd == CMD_UP) { Config.ShowUp = !Config.ShowUp; SaveRedraw(); }
         else if (cmd == CMD_COLOR) { Config.ColorTemps = !Config.ColorTemps; SaveRedraw(); }
         else if (cmd == CMD_TWOCOL) { Config.TwoColumn = !Config.TwoColumn; SaveRedraw(); }
+        else if (cmd == CMD_RESERVE)
+        {
+            Config.Reserve = !Config.Reserve;
+            Config.Save();
+            ApplySpace(Config.Reserve ? posX : 0, Config.Reserve);
+            firstDraw = true;
+            Draw(true);
+        }
         else if (cmd == CMD_ADMIN) { Config.RequestAdmin = !Config.RequestAdmin; Config.Save(); }
         else if (cmd == CMD_LEFT) { Config.OffsetX += 10; SaveRedraw(); }
         else if (cmd == CMD_RIGHT) { Config.OffsetX -= 10; SaveRedraw(); }
@@ -1691,8 +1838,19 @@ class Widget : Form
         s += "DPI 缩放: " + textScale.ToString("0.00") + "  设置字号: " + Config.FontSize
            + "px  实际字号: " + (font == null ? "-" : font.Size.ToString("0.0")) + "px" + Environment.NewLine;
         s += "开机启动: " + (Autostart.IsEnabled() ? "已启用" : "未启用") + Environment.NewLine;
+        s += "任务栏占位: " + (Config.Reserve ? "已预留" : "未启用") + "  任务按钮区宽度: " + ListWidthText() + Environment.NewLine;
         s += "窗口: " + curW + "x" + curH + " @ " + posX + "," + posY;
         MessageBox.Show(s, "TaskbarLite 诊断", MessageBoxButtons.OK, MessageBoxIcon.Information);
+    }
+
+    // 诊断用：当前任务按钮区宽度（收窄后 / 原始 都能看出来）
+    string ListWidthText()
+    {
+        IntPtr list = TaskListWindow();
+        if (list == IntPtr.Zero) return "找不到任务按钮区";
+        Native.RECT r;
+        if (!Native.GetWindowRect(list, out r)) return "读不到";
+        return (r.Right - r.Left) + "px (占位前 " + (savedListW > 0 ? savedListW + "px" : "未收窄") + ")";
     }
 
     void SaveRedraw()
@@ -1715,6 +1873,8 @@ class Widget : Form
     {
         try { if (timer != null) timer.Stop(); } catch { }
         try { if (zTimer != null) zTimer.Stop(); } catch { }
+        try { if (spaceTimer != null) spaceTimer.Stop(); } catch { }
+        try { ApplySpace(0, false); } catch { }    // 退出时把任务栏宽度还原
         try { if (sensors != null) sensors.Close(); } catch { }
         try { if (net != null) net.Close(); } catch { }
         base.OnFormClosing(e);
