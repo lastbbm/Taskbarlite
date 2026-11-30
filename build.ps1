@@ -1,4 +1,4 @@
-﻿param(
+param(
     [switch]$Run
 )
 $ErrorActionPreference = "Stop"
@@ -16,7 +16,8 @@ $refs = @(
     "/r:System.Drawing.dll",
     "/r:System.Windows.Forms.dll",
     "/r:System.Management.dll",
-    "/r:System.Core.dll"
+    "/r:System.Core.dll",
+    "/r:Accessibility.dll"
 )
 
 $args = @(
