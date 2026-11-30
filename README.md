@@ -2,8 +2,6 @@
 
 **在 Windows 任务栏托盘左侧显示 CPU 温度 / 显卡温度 / 网速的轻量小工具。** 单文件 exe（84 KB），免安装、免运行库、几乎不占 CPU。
 
-**下载**：[TaskbarLite.exe](dist/TaskbarLite.exe) ｜ [Releases](https://github.com/lastbbm/Taskbarlite/releases)（单文件，双击即用）
-
 ![任务栏效果](docs/taskbar.png)
 
 ```
