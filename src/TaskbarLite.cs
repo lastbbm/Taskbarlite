@@ -17,9 +17,9 @@ using Microsoft.Win32;
 [assembly: System.Reflection.AssemblyTitle("TaskbarLite")]
 [assembly: System.Reflection.AssemblyProduct("TaskbarLite")]
 [assembly: System.Reflection.AssemblyDescription("Windows 任务栏 CPU/显卡温度与网速监控")]
-[assembly: System.Reflection.AssemblyVersion("1.0.2.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.0.2.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("1.0.2")]
+[assembly: System.Reflection.AssemblyVersion("1.0.3.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.0.3.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.0.3")]
 [assembly: System.Reflection.AssemblyCopyright("MIT License")]
 
 static class Program
@@ -236,14 +236,11 @@ static class Native
     [DllImport("user32.dll")]
     public static extern IntPtr GetAncestor(IntPtr hWnd, uint flags);
 
-    // ---- 任务栏按钮的 MSAA 查询（拿按钮真实矩形，位置对齐用）----
-    public const uint OBJID_CLIENT = 0xFFFFFFFC;
-    public const int ROLE_PUSHBUTTON = 43;
-    public static readonly Guid IID_IAccessible = new Guid("618736E0-3C3D-11CF-810C-00AA00389B71");
+    [DllImport("user32.dll")]
+    public static extern IntPtr GetParent(IntPtr hWnd);
 
-    [DllImport("oleacc.dll")]
-    public static extern int AccessibleObjectFromWindow(IntPtr hwnd, uint objId, ref Guid iid,
-        [MarshalAs(UnmanagedType.Interface)] out object ppv);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    public static extern int GetClassName(IntPtr hWnd, System.Text.StringBuilder cls, int max);
 
     [DllImport("user32.dll")]
     public static extern IntPtr GetTopWindow(IntPtr hWnd);
@@ -1066,9 +1063,14 @@ class Widget : Form
     // -------- 任务栏占位 --------
     // 读数窗口本身是覆盖层，不占任务栏布局：任务栏按钮会一路排到它后面，任务栏占满时
     // 按钮就压在读数文字上。真正的"占位"只能是让任务栏自己少用一块宽度。
-    // 这里把任务栏内部的"任务按钮列表"（MSTaskListWClass）收窄到读数窗口左边界，
-    // explorer 于是只在这个宽度里排按钮，右边那块就空出来了。
-    // 只对别人的窗口做 SetWindowPos（公开的消息），不去动 rebar band，也不注入 explorer，
+    //
+    // 要收窄的是"任务按钮区的宿主窗口"（MSTaskSwWClass，MSTaskListWClass 的父窗口），
+    // 不是列表窗口本身：
+    //   * 只收窄 MSTaskListWClass：explorer 不会重排按钮，超出部分被直接裁掉——
+    //     最右边那个程序按钮会缺一块，只剩一条边贴在读数旁边；
+    //   * 收窄 MSTaskSwWClass：explorer 当成"任务栏变窄了"，自己把按钮按比例压窄，
+    //     一个程序按钮都不少（实测 12 个按钮 137px -> 124px，全部保留）。
+    // 只对别人的窗口做 SetWindowPos（公开操作），不碰 rebar band、不注入进程，
     // 所以不会把 explorer 搞崩。
     static IntPtr FindChild(IntPtr parent, string cls, int depth)
     {
@@ -1098,90 +1100,34 @@ class Widget : Form
         return listHwnd;
     }
 
-    // 只挪任务按钮列表的宽度：不动它的位置 / z 序，也不激活它
-    bool SetListWidth(IntPtr list, int w, int h)
+    // 真正要收窄的窗口：任务按钮区的宿主（MSTaskSwWClass）。
+    // 找不到宿主（比如以后系统改了结构）就退回列表窗口本身，效果差一点但不会坏。
+    IntPtr TaskListHost()
     {
-        return Native.SetWindowPos(list, IntPtr.Zero, 0, 0, w, h,
+        IntPtr list = TaskListWindow();
+        if (list == IntPtr.Zero) return IntPtr.Zero;
+        IntPtr parent = Native.GetParent(list);
+        if (parent != IntPtr.Zero && Native.IsWindow(parent) && ClassIs(parent, "MSTaskSwWClass"))
+            return parent;
+        return list;
+    }
+
+    static bool ClassIs(IntPtr hWnd, string cls)
+    {
+        System.Text.StringBuilder sb = new System.Text.StringBuilder(64);
+        if (Native.GetClassName(hWnd, sb, sb.Capacity) <= 0) return false;
+        return string.Equals(sb.ToString(), cls, StringComparison.OrdinalIgnoreCase);
+    }
+
+    // 只挪宽度：不动位置 / z 序，也不激活它
+    bool SetHostWidth(IntPtr host, int w, int h)
+    {
+        return Native.SetWindowPos(host, IntPtr.Zero, 0, 0, w, h,
             Native.SWP_NOMOVE | Native.SWP_NOZORDER | Native.SWP_NOACTIVATE);
     }
 
-    // 任务按钮的真实矩形（MSAA 取得，屏幕坐标）。
-    // 为什么需要：explorer 从左边一个个排按钮，超出任务按钮区的部分直接被裁掉。
-    // 如果我们的边界正好切在某个按钮中间，读数左边就会留一条按钮残边
-    // （看着还是"程序钻到读数下面"）。所以要按真实按钮位置把边界对齐。
-    // 全程 try/catch：MSAA 是跨进程 COM，任何一步失败都退回"不对齐"，不能让读数消失。
-    static List<int[]> TaskButtonRects(IntPtr list)
-    {
-        List<int[]> rects = new List<int[]>();
-        try
-        {
-            object obj;
-            Guid iid = Native.IID_IAccessible;
-            if (Native.AccessibleObjectFromWindow(list, Native.OBJID_CLIENT,
-                    ref iid, out obj) != 0 || obj == null) return rects;
-            Accessibility.IAccessible acc = obj as Accessibility.IAccessible;
-            if (acc == null) return rects;
-
-            int n = acc.accChildCount;
-            for (int i = 1; i <= n; i++)
-            {
-                object role = null;
-                try { role = acc.get_accRole(i); } catch { continue; }
-                if (role == null || Convert.ToInt32(role) != Native.ROLE_PUSHBUTTON) continue;
-                int x, y, w, h;
-                try { acc.accLocation(out x, out y, out w, out h, i); } catch { continue; }
-                if (w <= 0 || h <= 0) continue;
-                rects.Add(new int[] { x, w });
-            }
-        }
-        catch { }
-        return rects;
-    }
-
-    // 边界正好切掉某个按钮、只在边上留一条残影时，返回那个按钮的左边界（没有则 -1）
-    static int CutButtonLeft(IntPtr list, int listLeft, int width)
-    {
-        if (width <= 0) return -1;
-        int target = listLeft + width;
-        List<int[]> rects = TaskButtonRects(list);
-        for (int i = 0; i < rects.Count; i++)
-        {
-            int left = rects[i][0], right = left + rects[i][1];
-            int visible = target - left;      // 这个按钮露在边界左边的部分
-            int hidden = right - target;      // 被切掉的部分
-            // hidden 只有 1~3px 的是相邻按钮矩形的取整误差（不是真的切到了）；
-            // visible 为 0 说明边界正好落在按钮左边界上，已经对齐
-            if (hidden >= 4 && visible >= 1) return left;
-        }
-        return -1;
-    }
-
-    // 收窄到 want，再按"设完之后 explorer 实际排出来的按钮"把边界对齐；
-    // 按钮可能因为宽度变了重新排一次，所以最多修 3 遍
-    bool ApplySnapped(IntPtr list, int listLeft, int want, int h, int minW, int maxW)
-    {
-        int w = want;
-        if (w < minW) w = minW;
-        if (w > maxW) w = maxW;
-        if (!SetListWidth(list, w, h)) return false;
-
-        for (int pass = 0; pass < 3; pass++)
-        {
-            Native.RECT nr;
-            if (!Native.GetWindowRect(list, out nr)) return true;
-            int now = nr.Right - nr.Left;
-            int cut = CutButtonLeft(list, listLeft, now);
-            if (cut < 0) return true;                       // 边界上没有半个按钮了
-            int snapped = cut - listLeft;
-            if (snapped < minW) snapped = minW;
-            if (snapped >= now) return true;                // 不让再变窄了
-            if (!SetListWidth(list, snapped, h)) return true;
-        }
-        return true;
-    }
-
-    // reserve=true: 把列表右边界收到 widgetLeft（读数窗口左边界）左边，空出读数这块位置。
-    //               只有列表真的伸到读数下面时才动它（Win11 居中任务栏、按钮很少时列表本来就窄，
+    // reserve=true: 把任务按钮区的右边界收到 widgetLeft（读数窗口左边界）左边，空出读数这块位置。
+    //               只有按钮区真的伸到读数下面时才动它（Win11 居中任务栏、按钮很少时本来就窄，
     //               这时不动，免得把居中的按钮挤歪）。
     // reserve=false: 还原成收窄之前的宽度。
     // 外面包一层 try/catch：占位是附带功能，出任何意外都不能影响读数显示。
@@ -1193,15 +1139,15 @@ class Widget : Form
 
     void ApplySpaceCore(int widgetLeft, bool reserve)
     {
-        IntPtr list = TaskListWindow();
-        if (list == IntPtr.Zero) return;
+        IntPtr host = TaskListHost();
+        if (host == IntPtr.Zero) return;
 
-        Native.RECT lr;
-        if (!Native.GetWindowRect(list, out lr)) return;
-        int curW = lr.Right - lr.Left, h = lr.Bottom - lr.Top;
+        Native.RECT hr;
+        if (!Native.GetWindowRect(host, out hr)) return;
+        int curW = hr.Right - hr.Left, h = hr.Bottom - hr.Top;
         if (curW <= 0 || h <= 0) return;
 
-        // explorer 又自己排过一次（新开 / 关闭程序后会把宽度改回去）：以它这次给的宽度为准
+        // explorer 又自己排过一次（新开 / 关闭程序、改 DPI 后会把宽度改回去）：以它这次给的为准
         if (spaceSet && curW != spaceW)
         {
             savedListW = curW;
@@ -1211,7 +1157,7 @@ class Widget : Form
         if (!reserve)                                   // 还回去
         {
             if (!spaceSet || savedListW <= 0) return;
-            if (SetListWidth(list, savedListW, h))
+            if (SetHostWidth(host, savedListW, h))
             {
                 spaceSet = false;
                 spaceW = 0;
@@ -1221,7 +1167,7 @@ class Widget : Form
             return;
         }
 
-        int want = widgetLeft - S(2) - lr.Left;
+        int want = widgetLeft - S(2) - hr.Left;
         if (spaceSet && curW == spaceW && want == spaceWant) return;   // 已经是最优状态，别重复折腾
 
         int fullW;
@@ -1231,20 +1177,23 @@ class Widget : Form
         }
         else
         {
-            if (want >= curW) return;                   // 列表本来就没伸过来：不动
+            if (want >= curW) return;                   // 按钮区本来就没伸过来：不动
             savedListW = curW;                          // 记下原始宽度
             fullW = curW;
         }
 
         int minW = fullW / 3;                           // 至少给程序按钮留 1/3 宽度
         if (minW < S(140)) minW = S(140);
+        if (want < minW) want = minW;                   // 读数特别宽时也不把按钮挤没
+        if (want > fullW) want = fullW;
+        if (want == curW) return;
 
-        if (ApplySnapped(list, lr.Left, want, h, minW, fullW))
+        if (SetHostWidth(host, want, h))
         {
             spaceSet = true;
             spaceWant = want;
             Native.RECT nr;
-            spaceW = Native.GetWindowRect(list, out nr) ? nr.Right - nr.Left : want;
+            spaceW = Native.GetWindowRect(host, out nr) ? nr.Right - nr.Left : want;
         }
     }
 

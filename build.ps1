@@ -16,8 +16,7 @@ $refs = @(
     "/r:System.Drawing.dll",
     "/r:System.Windows.Forms.dll",
     "/r:System.Management.dll",
-    "/r:System.Core.dll",
-    "/r:Accessibility.dll"
+    "/r:System.Core.dll"
 )
 
 $args = @(
