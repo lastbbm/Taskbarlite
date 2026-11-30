@@ -17,9 +17,9 @@ using Microsoft.Win32;
 [assembly: System.Reflection.AssemblyTitle("TaskbarLite")]
 [assembly: System.Reflection.AssemblyProduct("TaskbarLite")]
 [assembly: System.Reflection.AssemblyDescription("Windows 任务栏 CPU/显卡温度与网速监控")]
-[assembly: System.Reflection.AssemblyVersion("1.0.3.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.0.3.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("1.0.3")]
+[assembly: System.Reflection.AssemblyVersion("1.0.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.0.0.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.0")]
 [assembly: System.Reflection.AssemblyCopyright("MIT License")]
 
 static class Program
